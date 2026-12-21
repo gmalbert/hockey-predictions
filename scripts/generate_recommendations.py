@@ -52,6 +52,32 @@ def _start(value):
         return None
 
 
+def _team_metrics(stats):
+    required = (stats.get("goals_for_pg"), stats.get("goals_against_pg")) if stats else ()
+    if (not stats or not stats.get("games_played", 0) or not required
+            or not all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in required)):
+        return None
+    return TeamMetrics.from_api_response(stats)
+
+
+def _standings_metrics(payload, today, season, observed_at):
+    """Use dated, same-season, regular-season NHL standings for the legacy xG model."""
+    stamped = _start(payload.get("standingsDateTimeUtc"))
+    if not stamped or stamped > observed_at or stamped.astimezone(ET).date() != today:
+        return {}
+    result = {}
+    for row in payload.get("standings", []):
+        if (str(row.get("seasonId")) != season or row.get("gameTypeId") != 2
+                or row.get("date") != today.isoformat()):
+            continue
+        team = (row.get("teamAbbrev") or {}).get("default")
+        games, gf, ga = (row.get(k) for k in ("gamesPlayed", "goalFor", "goalAgainst"))
+        if not team or any(type(x) is not int or x <= 0 for x in (games, gf, ga)):
+            continue
+        result[team] = TeamMetrics(team, gf / games, ga / games, 0, 0, 0, 0)
+    return result
+
+
 def generate(client, clock=lambda: datetime.now(timezone.utc)):
     """Return a diagnostic envelope, even when no recommendation is safe."""
     requested_at = clock()
@@ -104,14 +130,31 @@ def generate(client, clock=lambda: datetime.now(timezone.utc)):
     except Exception as exc:
         print(f"[NHL] Analytics unavailable; using legacy model: {exc}", file=sys.stderr)
         analytics = {}
+    standings = None
+    summary_unavailable = False
     for event_id, start, home, away, book, prices in candidates:
         try:
-            h_stats = client.get_team_summary(home, season=season)
-            a_stats = client.get_team_summary(away, season=season)
-            if not all(s and s.get("games_played", 0) > 0 for s in (h_stats, a_stats)):
-                raise ValueError("team stats missing")
-            h_metrics, a_metrics = map(TeamMetrics.from_api_response, (h_stats, a_stats))
-            if analytics.get(home) and analytics.get(away):
+            h_metrics = a_metrics = None
+            if not summary_unavailable:
+                try:
+                    h_metrics = _team_metrics(client.get_team_summary(home, season=season))
+                    a_metrics = _team_metrics(client.get_team_summary(away, season=season))
+                except Exception as exc:
+                    print(f"[NHL] Season team summary unavailable: {exc}", file=sys.stderr)
+                    summary_unavailable = True
+            use_standings = h_metrics is None or a_metrics is None
+            if use_standings:
+                if standings is None:
+                    standings = {}
+                    try:
+                        data = client.get_standings_for_day(today)
+                        standings = _standings_metrics(data, today, season, clock())
+                    except Exception as exc:
+                        print(f"[NHL] Dated standings unavailable: {exc}", file=sys.stderr)
+                h_metrics, a_metrics = standings.get(home), standings.get(away)
+                if h_metrics is None or a_metrics is None:
+                    raise ValueError("team stats missing")
+            if not use_standings and analytics.get(home) and analytics.get(away):
                 try:
                     xg = calculate_expected_goals_with_analytics(
                         h_metrics, a_metrics, home_analytics=analytics[home],
@@ -122,7 +165,7 @@ def generate(client, clock=lambda: datetime.now(timezone.utc)):
                     source = "Legacy"
             else:
                 xg = calculate_expected_goals(h_metrics, a_metrics)
-                source = "Legacy"
+                source = "Legacy (NHL standings)" if use_standings else "Legacy"
             probs = calculate_win_probability(*xg, max_goals=30)
             pair = probs.home_win, probs.away_win
             if not probability_pair(pair):

@@ -160,6 +160,11 @@ class NHLClient:
     # Standings Endpoints
     # -------------------------------------------------------------------------
     
+    def get_standings_for_day(self, game_date: date) -> dict:
+        """Fetch dated standings without falling back to an older local cache."""
+        return self._fetch_sync(f"{self.BASE_WEB_API}/standings/{game_date.isoformat()}",
+                                ttl=timedelta(0))
+
     def get_standings(self) -> dict:
         """
         Get current league standings.

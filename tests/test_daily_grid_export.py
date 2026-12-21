@@ -30,7 +30,7 @@ class RegressionTest(unittest.TestCase):
         fetch = patch.object(client, "_fetch_sync", return_value={"events": events}).start()
         # Match the ESPN collection shape (list).
         fetch.return_value["events"] = list(events)
-        summary = patch.object(client, "get_team_summary", return_value={"games_played": 25}).start()
+        summary = patch.object(client, "get_team_summary", return_value=dict(games_played=25, goals_for_pg=3, goals_against_pg=3)).start()
         patch.object(client, "get_team_analytics", return_value={}).start()
         patch.object(producer, "calculate_win_probability", return_value=
                      type("Probabilities", (), {"home_win": .55, "away_win": .45})()).start()
@@ -103,6 +103,27 @@ class RegressionTest(unittest.TestCase):
                 out = exporter.export(result | {"recommendations": [row | changed]}, NOW)
                 self.assertEqual(out["meta"]["status"], "no_current_recommendations")
                 self.assertEqual(out["bets"], [])
+
+    def test_live_standings_fallback_preserves_legacy_model(self):
+        client, _, summary = self.setup_client(event())
+        summary.side_effect = ConnectionError("Unsupported request (SEASON)")
+        def row(team, **updates):
+            return dict(teamAbbrev={"default": team}, date="2026-12-21", gameTypeId=2,
+                        seasonId=20262027, gamesPlayed=25, goalFor=75, goalAgainst=60) | updates
+
+        standings = dict(standingsDateTimeUtc=NOW.isoformat(),
+                         standings=[row("TOR"), row("WSH")])
+        with patch.object(client, "get_standings_for_day", return_value=standings):
+            result = producer.generate(client, clock=lambda: NOW)
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("NHL standings", result["recommendations"][0]["notes"])
+        for invalid in (standings | {"standingsDateTimeUtc": "2026-12-20T14:00Z"},
+                        standings | {"standingsDateTimeUtc": "2026-12-21T14:01Z"},
+                        standings | {"standings": [row("TOR"), row("WSH", seasonId=20252026)]}):
+            with patch.object(client, "get_standings_for_day", return_value=invalid):
+                result = producer.generate(client, clock=lambda: NOW)
+            self.assertEqual(result["status"], "model_unavailable")
+            self.assertEqual(result["recommendations"], [])
 
     def test_distinguishes_available_prices_below_threshold(self):
         client, _, _ = self.setup_client(event(home="+105", away="-130"))
