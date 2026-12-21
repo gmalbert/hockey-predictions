@@ -171,3 +171,5 @@ secrets.json
 api_keys.json
 config/local_config.py
 hockey-predictions.code-workspace
+# Intermediate daily Grid snapshot (separate from the app’s tracked recommendations)
+data_files/nhl_grid_recommendations.json

@@ -77,6 +77,8 @@ class NHLClient:
             return False
         mtime = datetime.fromtimestamp(cache_path.stat().st_mtime)
         cache_ttl = ttl if ttl is not None else self.cache_ttl
+        if cache_ttl <= timedelta(0):
+            return False
         return datetime.now() - mtime < cache_ttl
     
     def _fetch_sync(self, url: str, ttl: Optional[timedelta] = None) -> dict[str, Any]:
@@ -158,6 +160,11 @@ class NHLClient:
     # Standings Endpoints
     # -------------------------------------------------------------------------
     
+    def get_standings_for_day(self, game_date: date) -> dict:
+        """Fetch dated standings without falling back to an older local cache."""
+        return self._fetch_sync(f"{self.BASE_WEB_API}/standings/{game_date.isoformat()}",
+                                ttl=timedelta(0))
+
     def get_standings(self) -> dict:
         """
         Get current league standings.
@@ -378,6 +385,14 @@ class NHLClient:
     # ESPN Odds Endpoints
     # -------------------------------------------------------------------------
     
+    def get_espn_odds_for_day(self, game_date: date) -> list[dict]:
+        """Read one Eastern calendar slate; always bypass the local odds cache."""
+        url = f"{self.ESPN_SCORES_API}?dates={game_date:%Y%m%d}"
+        data = self._fetch_sync(url, ttl=timedelta(0))
+        if not isinstance(data.get("events"), list):
+            raise ValueError("ESPN NHL scoreboard did not return an events list")
+        return [self._parse_espn_game(event) for event in data["events"]]
+
     def get_espn_odds(self, days_ahead: int = 7) -> list[dict]:
         """
         Get betting odds from ESPN for upcoming NHL games.
@@ -453,6 +468,7 @@ class NHLClient:
             "name": event.get("name"),
             "date": event.get("date"),
             "status": event.get("status", {}).get("type", {}).get("description", "Unknown"),
+            "status_code": event.get("status", {}).get("type", {}).get("name"),
             "home_team": home_team,
             "away_team": away_team,
             "odds": []
