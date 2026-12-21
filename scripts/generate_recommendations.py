@@ -1,21 +1,12 @@
-"""
-scripts/generate_recommendations.py — NHL (hockey-predictions)
-
-Generates data_files/recommendations.json by:
-  1. Fetching today's NHL schedule (and next few days)
-  2. Loading team stats and analytics
-  3. Running the xG / win-probability model
-  4. Comparing to ESPN DraftKings odds
-  5. Writing picks with positive edge
-
-Reads by: scripts/export_best_bets.py (which then writes best_bets_today.json)
-"""
+"""Build a fresh, same-day NHL moneyline recommendation snapshot."""
 import json
+import math
+import re
 import sys
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
-# Add repo root to path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
@@ -27,179 +18,144 @@ from src.models.expected_goals import (
 )
 from src.models.win_probability import calculate_win_probability
 
-OUT_PATH = ROOT / "data_files" / "recommendations.json"
-MIN_EDGE = 0.03           # only include picks with ≥3 % edge
-LOOKAHEAD_DAYS = 7
+OUT_PATH = ROOT / "data_files" / "nhl_grid_recommendations.json"
+ET = ZoneInfo("America/New_York")
+MIN_EDGE = 0.03
+ESPN_TEAM_ALIASES = {"LA": "LAK", "NJ": "NJD", "SJ": "SJS", "TB": "TBL", "WAS": "WSH", "UTAH": "UTA"}
 
 
-def _american_to_prob(odds: int | None) -> float | None:
-    """American moneyline → implied probability (no vig removal)."""
-    if odds is None:
-        return None
-    if odds > 0:
-        return 100.0 / (odds + 100.0)
+def american_odds(raw):
+    """ESPN sends signed strings; reject unknown and invalid prices."""
+    if type(raw) is int:
+        odds = raw
+    elif isinstance(raw, str) and re.fullmatch(r"[+-]?\d{3,5}", raw.strip()):
+        odds = int(raw)
     else:
-        return abs(odds) / (abs(odds) + 100.0)
+        return None
+    return odds if abs(odds) >= 100 else None
 
 
-def _tier(edge: float) -> str:
-    if edge >= 0.08:
-        return "Elite"
-    elif edge >= 0.03:
-        return "Strong"
-    elif edge >= 0.01:
-        return "Good"
-    return "Standard"
+def implied_probability(odds):
+    return (100 if odds > 0 else abs(odds)) / (abs(odds) + 100)
 
 
-def main() -> None:
-    today = date.today()
-    client = NHLClient(cache_ttl_minutes=60)
+def probability_pair(value):
+    return all(isinstance(x, (float, int)) and math.isfinite(x) and 0 <= x <= 1
+               for x in value) and math.isclose(sum(value), 1, abs_tol=2e-4)
 
-    # ── 1. Fetch upcoming games with odds ────────────────────────────────────
-    print("[generate_recommendations] Fetching upcoming games with odds...")
+
+def _start(value):
     try:
-        odds_games = client.get_espn_odds(days_ahead=LOOKAHEAD_DAYS)
-    except Exception as e:
-        print(f"[generate_recommendations] ESPN odds fetch failed: {e}")
-        odds_games = []
+        start = datetime.fromisoformat(value)
+        return start if start.tzinfo is not None else None
+    except (TypeError, ValueError):
+        return None
 
-    if not odds_games:
-        print("[generate_recommendations] No upcoming games found — writing empty output")
-        OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        OUT_PATH.write_text(json.dumps([], indent=2))
-        return
 
-    # ── 2. Load team analytics (best effort) ────────────────────────────────
-    print("[generate_recommendations] Loading team analytics...")
+def generate(client, clock=lambda: datetime.now(timezone.utc)):
+    """Return a diagnostic envelope, even when no recommendation is safe."""
+    requested_at = clock()
+    today = requested_at.astimezone(ET).date()
+    result = dict(game_date=today.isoformat(), status="no_scheduled_games",
+                  upcoming_games=0, priced_games=0, modeled_games=0, recommendations=[])
     try:
-        analytics_data = client.get_team_analytics(season="20252026")
-    except Exception as e:
-        print(f"[generate_recommendations] Analytics fetch failed: {e} — using legacy model")
-        analytics_data = {}
+        games = client.get_espn_odds_for_day(today)
+    except Exception as exc:
+        print(f"[NHL] ESPN scoreboard unavailable: {exc}", file=sys.stderr)
+        return result | {"status": "feed_unavailable"}
+    captured_at = clock()
 
-    # ── 3. Build recommendations ─────────────────────────────────────────────
-    recommendations = []
-
-    for game in odds_games:
-        home_abbr = game.get("home_team")
-        away_abbr = game.get("away_team")
-        game_date_str = (game.get("date") or "")[:10]  # ISO date portion
-
-        if not home_abbr or not away_abbr:
+    seen = set()
+    candidates = []
+    for game in games:
+        start = _start(game.get("date"))
+        home, away = game.get("home_team"), game.get("away_team")
+        home = ESPN_TEAM_ALIASES.get(home, home)
+        away = ESPN_TEAM_ALIASES.get(away, away)
+        event_id = game.get("game_id")
+        if (not start or start <= captured_at or start.astimezone(ET).date() != today
+                or game.get("status_code") != "STATUS_SCHEDULED"
+                or not event_id or event_id in seen or not home or not away or home == away):
             continue
+        seen.add(event_id)
+        result["upcoming_games"] += 1
+        for provider in sorted(game.get("odds", []), key=lambda item: item.get("provider") not in
+                               ("DraftKings", "DraftKings Sportsbook")):
+            book = provider.get("provider")
+            if not isinstance(book, str) or not book.strip() or book == "Unknown":
+                continue
+            moneyline = provider.get("moneyline") or {}
+            prices = [american_odds(moneyline.get(side)) for side in ("home", "away")]
+            if None in prices:
+                continue
+            candidates.append((event_id, start, home, away, book, prices))
+            break
 
-        # Parse DraftKings odds (prefer DK, fall back to first provider)
-        dk_odds = None
-        for provider in game.get("odds", []):
-            if provider.get("provider") in ("DraftKings", "DraftKings Sportsbook"):
-                dk_odds = provider
-                break
-        if dk_odds is None and game.get("odds"):
-            dk_odds = game["odds"][0]
+    if not seen:
+        return result
+    result["priced_games"] = len(candidates)
+    if not candidates:
+        return result | {"status": "no_verified_prices"}
 
-        home_ml = dk_odds.get("moneyline", {}).get("home") if dk_odds else None
-        away_ml = dk_odds.get("moneyline", {}).get("away") if dk_odds else None
-
-        home_implied = _american_to_prob(home_ml)
-        away_implied = _american_to_prob(away_ml)
-
-        # ── 4. Team stats for xG model ────────────────────────────────────
+    season_start = today.year if today.month >= 7 else today.year - 1
+    season = f"{season_start}{season_start + 1}"
+    try:
+        analytics = client.get_team_analytics(season=season)
+    except Exception as exc:
+        print(f"[NHL] Analytics unavailable; using legacy model: {exc}", file=sys.stderr)
+        analytics = {}
+    for event_id, start, home, away, book, prices in candidates:
         try:
-            home_stats = client.get_team_summary(home_abbr) or {}
-            away_stats = client.get_team_summary(away_abbr) or {}
-        except Exception:
-            home_stats = away_stats = {}
-
-        if not home_stats or not away_stats:
-            print(f"[generate_recommendations] No stats for {away_abbr} @ {home_abbr} — skipping")
+            h_stats = client.get_team_summary(home, season=season)
+            a_stats = client.get_team_summary(away, season=season)
+            if not all(s and s.get("games_played", 0) > 0 for s in (h_stats, a_stats)):
+                raise ValueError("team stats missing")
+            h_metrics, a_metrics = map(TeamMetrics.from_api_response, (h_stats, a_stats))
+            if analytics.get(home) and analytics.get(away):
+                try:
+                    xg = calculate_expected_goals_with_analytics(
+                        h_metrics, a_metrics, home_analytics=analytics[home],
+                        away_analytics=analytics[away], analytics_weight=0.5)
+                    source = "Analytics blend"
+                except Exception:
+                    xg = calculate_expected_goals(h_metrics, a_metrics)
+                    source = "Legacy"
+            else:
+                xg = calculate_expected_goals(h_metrics, a_metrics)
+                source = "Legacy"
+            probs = calculate_win_probability(*xg, max_goals=30)
+            pair = probs.home_win, probs.away_win
+            if not probability_pair(pair):
+                raise ValueError("invalid model probability pair")
+        except Exception as exc:
+            print(f"[NHL] Withheld {away} @ {home}: {exc}", file=sys.stderr)
             continue
+        result["modeled_games"] += 1
+        for team, odds, prob in zip((home, away), prices, pair):
+            edge = prob - implied_probability(odds)
+            if edge < MIN_EDGE:
+                continue
+            result["recommendations"].append(dict(
+                event_id=str(event_id), game_date=today.isoformat(),
+                game_time=start.isoformat(), game=f"{away} @ {home}",
+                home_team=home, away_team=away, bet_type="Moneyline", pick=team,
+                confidence=round(prob, 6), edge=round(edge, 6),
+                odds=odds, bookmaker=book, quote_captured_at=captured_at.isoformat(),
+                notes=f"{source}; ESPN pre-match observation",
+            ))
+    status = ("ok" if result["recommendations"] else
+              "no_qualifying_picks" if result["modeled_games"] else "model_unavailable")
+    return result | {"status": status}
 
-        try:
-            home_tm = TeamMetrics.from_api_response(home_stats)
-            away_tm = TeamMetrics.from_api_response(away_stats)
-        except Exception as e:
-            print(f"[generate_recommendations] TeamMetrics error for {away_abbr} @ {home_abbr}: {e}")
-            continue
 
-        home_analytics = analytics_data.get(home_abbr)
-        away_analytics = analytics_data.get(away_abbr)
-
-        if home_analytics and away_analytics:
-            try:
-                home_xg, away_xg = calculate_expected_goals_with_analytics(
-                    home_tm, away_tm,
-                    home_analytics=home_analytics,
-                    away_analytics=away_analytics,
-                    analytics_weight=0.5,
-                )
-                model_source = "Analytics blend"
-            except Exception:
-                home_xg, away_xg = calculate_expected_goals(home_tm, away_tm)
-                model_source = "Legacy"
-        else:
-            home_xg, away_xg = calculate_expected_goals(home_tm, away_tm)
-            model_source = "Legacy"
-
-        try:
-            probs = calculate_win_probability(home_xg, away_xg)
-        except Exception as e:
-            print(f"[generate_recommendations] Win prob error for {away_abbr} @ {home_abbr}: {e}")
-            continue
-
-        home_win_prob = probs.home_win
-        away_win_prob = probs.away_win
-
-        # Game time (human-readable)
-        raw_dt = game.get("date", "")
-        try:
-            game_dt = datetime.fromisoformat(raw_dt.replace("Z", "+00:00"))
-            game_time = game_dt.astimezone().strftime("%-I:%M %p ET")
-        except Exception:
-            game_time = ""
-
-        matchup = f"{away_abbr} @ {home_abbr}"
-        game_date = game_date_str or today.isoformat()
-
-        # ── 5. Edge calculation ───────────────────────────────────────────
-        if home_implied is not None:
-            home_edge = home_win_prob - home_implied
-            if home_edge >= MIN_EDGE:
-                recommendations.append({
-                    "date":           game_date,
-                    "game_time":      game_time,
-                    "matchup":        matchup,
-                    "home_team":      home_abbr,
-                    "away_team":      away_abbr,
-                    "bet_type":       "ML",
-                    "recommendation": home_abbr,
-                    "model_prob":     round(home_win_prob, 4),
-                    "edge":           round(home_edge, 4),
-                    "odds":           home_ml,
-                    "notes":          model_source,
-                })
-
-        if away_implied is not None:
-            away_edge = away_win_prob - away_implied
-            if away_edge >= MIN_EDGE:
-                recommendations.append({
-                    "date":           game_date,
-                    "game_time":      game_time,
-                    "matchup":        matchup,
-                    "home_team":      home_abbr,
-                    "away_team":      away_abbr,
-                    "bet_type":       "ML",
-                    "recommendation": away_abbr,
-                    "model_prob":     round(away_win_prob, 4),
-                    "edge":           round(away_edge, 4),
-                    "odds":           away_ml,
-                    "notes":          model_source,
-                })
-
-    # ── 6. Write output ───────────────────────────────────────────────────────
+def main():
+    result = generate(NHLClient(cache_ttl_minutes=0))
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OUT_PATH.write_text(json.dumps(recommendations, indent=2, ensure_ascii=False))
-    print(f"[generate_recommendations] Wrote {len(recommendations)} recommendations → {OUT_PATH}")
+    temp_path = OUT_PATH.with_suffix(".tmp")
+    temp_path.write_text(json.dumps(result, indent=2, allow_nan=False))
+    temp_path.replace(OUT_PATH)
+    print(f"[NHL] Recommendation status: {result['status']} "
+          f"({result['priced_games']}/{result['upcoming_games']} upcoming games priced)")
 
 
 if __name__ == "__main__":
